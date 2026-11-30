@@ -33,11 +33,60 @@ my %requiredVars = ('DB_HOST' => $ENV{DB_HOST},
 
 my $metadata = getMetadata("$inputDir/vdi-meta.json");
 
-validateRnaseqrc($inputDir) if ($metadata->{type} && $metadata->{type}->{name} eq 'rnaseqrc');
+my $type = $metadata->{type} && $metadata->{type}->{name};
 
-my $installer = ApiCommonData::Load::InstallEdaStudyFromArtifacts->new(\%requiredVars);
+validateRnaseqrc($inputDir) if ($type eq 'rnaseqrc');
+my $inferredOrganisms = validatePhenotype($inputDir) if ($type eq 'phenotype');
 
-$installer->installData();
+my $installer = ApiCommonData::Load::InstallEdaStudyFromArtifacts->new(\%requiredVars, $inferredOrganisms);
+
+my $installConfig = $installer->installData();
+
+# union in dataset's attributegraph and attributevalue tables to shared tables, for access by wdk model.
+writeToUnionTables($type, $config, \%requiredVars) if ($type eq 'phenotype');
+
+sub writeToUnionTables {
+  my ($type,
+      $config,    # derived from install.json file
+      \%requiredVars) = @_;  # db info
+
+  my @sourceTableNames;
+  foreach my $config (@$configsArray) {
+    my $name = $config->{name};
+    next if $config->{type} ne 'table';
+    push(@sourceTableNames, $name) if $config->{type} eq 'table' && ($name =~ /^attributegraph/i || $name =~ /^attributevalue/i);
+  }
+
+  die "Dataset has more than one entity. Not allowed for dataset type $type. Found these tables: " . join(', ', @sourceTableNames) if scalar(@sourceTablenames != 2);
+
+  my $dbh = $getDbh();
+
+  my $entityId = findEntityId($dbh, $ENV{DB_SCHEMA}, $userDatasetId);
+}
+
+sub findEntityId {
+  my ($dbh, $schema, $userDatasetId) = @_;
+
+  my $schema = $self->getDbSchema();
+
+  my $sql = "
+    SELECT s.internal_abbrev AS study_abbrev,
+           e.internal_abbrev AS entity_abbrev
+    FROM   $schema.study s
+    JOIN   $schema.entitytypegraph e
+           ON e.study_stable_id = s.stable_id
+    WHERE  s.user_dataset_id = '$userDatasetId'
+";
+
+  my $sth = $dbh->prepare($sql);
+  $sth->execute();
+  while (my ($studyAbbrev, $entityAbbrev) = $sth->fetchrow_array()) {
+    my $tbl = "attributegraph_${studyAbbrev}_$entityAbbrev";
+    $self->patchProviderLabel($tbl, $userDatasetId);
+    $self->updateVariableTables($tbl, $entityAbbrev, $userDatasetId);
+  }
+
+}
 
 ######################################################################################################
 
