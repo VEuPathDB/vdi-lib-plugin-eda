@@ -62,6 +62,25 @@ sub writeToUnionTables {
   my $dbh = $getDbh();
 
   my $entityId = findEntityId($dbh, $ENV{DB_SCHEMA}, $userDatasetId);
+
+  foreach my $tableNm (@sourceTablenames) {
+    my $sql;
+    if ($tableNm =~ /attributegraph/) {
+      # only capture columns the apicommon model does/might need.
+      $sql =
+	"insert into $schema.attributegraph(user_dataset_id, entity_stable_id, attribute_stable_id, data_type, definition, display_name, hidden, is_multi_valued, units)
+         select '$datasetId' as user_dataset_id, '$entityId' as entity_stable_id, stable_id as attribute_stable_id, data_type, definition, display_name, hidden, is_multi_valued, units from $schema.$tableNm
+";
+    } else {
+      $tableNm =~ /^\w+_\w+_(\S+)$/ or die "Can't find entity suffix from table $tableNm";
+      my $entityId = "$1_stable_id";  # unfortunately, this table names its entity_stable_id idiosyncratically like this: phenotyp_stable_id
+      $sql =
+	"insert into $schema.attributevalue(user_dataset_id, entity_stable_id, attribute_stable_id, string_value, number_value, date_value)
+         select '$datasetId' as user_dataset_id, '$entityId' as entity_stable_id, attribute_stable_id, string_value, number_value, date_value from $schema.$tableNm
+";
+    }
+    $dbh->do($sql);
+  }
 }
 
 sub findEntityId {
@@ -70,8 +89,7 @@ sub findEntityId {
   my $schema = $self->getDbSchema();
 
   my $sql = "
-    SELECT s.internal_abbrev AS study_abbrev,
-           e.internal_abbrev AS entity_abbrev
+    SELECT e.stable_id
     FROM   $schema.study s
     JOIN   $schema.entitytypegraph e
            ON e.study_stable_id = s.stable_id
@@ -80,12 +98,9 @@ sub findEntityId {
 
   my $sth = $dbh->prepare($sql);
   $sth->execute();
-  while (my ($studyAbbrev, $entityAbbrev) = $sth->fetchrow_array()) {
-    my $tbl = "attributegraph_${studyAbbrev}_$entityAbbrev";
-    $self->patchProviderLabel($tbl, $userDatasetId);
-    $self->updateVariableTables($tbl, $entityAbbrev, $userDatasetId);
-  }
-
+  my ($entityId) = $sth->fetchrow_array();
+  die "Can't find entity stable_id" unless $entityId;
+  return $entityId;
 }
 
 ######################################################################################################
