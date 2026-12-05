@@ -1,13 +1,22 @@
 #!/usr/bin/perl
-use lib "$ENV{GUS_HOME}/lib/perl";
-use ApiCommonData::Load::InstallEdaStudyFromArtifacts;
 use FindBin;
 use lib "$FindBin::Bin/../lib/perl";
 use VdiPerlUtils;
 use JSON;
+#use lib "$ENV{GUS_HOME}/lib/perl";
+use ApiCommonData::Load::InstallEdaStudyFromArtifacts;
 
-# use this for local dev
-#use InstallEdaStudyFromArtifacts;
+=pod
+
+For local dev:
+ mkdir -p lib/perl/ApiCommonData/Load  (ignored by git)
+ cp ApiCommonData/Load/lib/perl/InstallEdaStudyFromArtifacts.pm lib/perl/ApiCommonData/Load
+ cp ApiCommonData/Load/lib/perl/Psql.pm lib/perl/ApiCommonData/Load
+ cp vdi-lib-perl-utils/lib/perl/VdiPerlUtils lib/perl
+
+ comment out --> #use lib "$ENV{GUS_HOME}/lib/perl";
+
+=cut
 
 use strict;
 
@@ -19,7 +28,7 @@ usage() unless scalar(@ARGV) == 2;
 
 for my $envVar (@envVars) { die "Missing env variable '$envVar'\n" unless $ENV{$envVar}; }
 
-my %requiredVars = ('DB_HOST' => $ENV{DB_HOST},
+my %requiredEnvVars = ('DB_HOST' => $ENV{DB_HOST},
                     'DB_PORT' => $ENV{DB_PORT},
                     'DB_NAME' => $ENV{DB_NAME},
                     'DB_USER' => $ENV{DB_USER},
@@ -38,17 +47,25 @@ my $type = $metadata->{type} && $metadata->{type}->{name};
 validateRnaseqrc($inputDir) if ($type eq 'rnaseqrc');
 my $inferredOrganisms = validatePhenotype($inputDir) if ($type eq 'phenotype');
 
-my $installer = ApiCommonData::Load::InstallEdaStudyFromArtifacts->new(\%requiredVars, $inferredOrganisms);
+my $installer = ApiCommonData::Load::InstallEdaStudyFromArtifacts->new(\%requiredEnvVars, $inferredOrganisms);
 
-my $installConfig = $installer->installData();
+$installer->installData();
 
-# union in dataset's attributegraph and attributevalue tables to shared tables, for access by wdk model.
-writeToUnionTables($type, $config, \%requiredVars) if ($type eq 'phenotype');
+# union dataset's attributegraph and attributevalue tables into shared tables, for access by wdk model.
+writeToUnionTables($userDatasetId,
+		   $type,
+		   $installer->getConfigsArrayFromInstallJsonFile(),
+		   \%requiredEnvVars)
+  if ($type eq 'phenotype');
+
+#####################################################################################################
+#####################################################################################################
 
 sub writeToUnionTables {
-  my ($type,
-      $config,    # derived from install.json file
-      \%requiredVars) = @_;  # db info
+  my ($datasetId,
+      $type,
+      $configsArray,    # derived from install.json file
+      $requiredEnvVars) = @_;  # db connect info from env vars
 
   my @sourceTableNames;
   foreach my $config (@$configsArray) {
@@ -57,13 +74,14 @@ sub writeToUnionTables {
     push(@sourceTableNames, $name) if $config->{type} eq 'table' && ($name =~ /^attributegraph/i || $name =~ /^attributevalue/i);
   }
 
-  die "Dataset has more than one entity. Not allowed for dataset type $type. Found these tables: " . join(', ', @sourceTableNames) if scalar(@sourceTablenames != 2);
+  die "Dataset has more than one entity. Not allowed for dataset type $type. Found these tables: " . join(', ', @sourceTableNames) if scalar(@sourceTableNames != 2);
 
-  my $dbh = $getDbh();
+  my $dbh = &getDbh();
 
-  my $entityId = findEntityId($dbh, $ENV{DB_SCHEMA}, $userDatasetId);
+  my $schema = $requiredEnvVars->{DB_SCHEMA};
+  my $entityId = findEntityId($dbh, $schema, $userDatasetId);
 
-  foreach my $tableNm (@sourceTablenames) {
+  foreach my $tableNm (@sourceTableNames) {
     my $sql;
     if ($tableNm =~ /attributegraph/) {
       # only capture columns the apicommon model does/might need.
@@ -85,8 +103,6 @@ sub writeToUnionTables {
 
 sub findEntityId {
   my ($dbh, $schema, $userDatasetId) = @_;
-
-  my $schema = $self->getDbSchema();
 
   my $sql = "
     SELECT e.stable_id
