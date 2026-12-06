@@ -5,14 +5,16 @@ use VdiPerlUtils;
 use JSON;
 #use lib "$ENV{GUS_HOME}/lib/perl";
 use ApiCommonData::Load::InstallEdaStudyFromArtifacts;
+use Data::Dumper;
 
 =pod
 
 For local dev:
  mkdir -p lib/perl/ApiCommonData/Load  (ignored by git)
- cp ApiCommonData/Load/lib/perl/InstallEdaStudyFromArtifacts.pm lib/perl/ApiCommonData/Load
- cp ApiCommonData/Load/lib/perl/Psql.pm lib/perl/ApiCommonData/Load
- cp vdi-lib-perl-utils/lib/perl/VdiPerlUtils lib/perl
+ ln -s ApiCommonData/Load/lib/perl/InstallEdaStudyFromArtifacts.pm lib/perl/ApiCommonData/Load
+ ln -s ApiCommonData/Load/lib/perl/Psql.pm lib/perl/ApiCommonData/Load
+ ln -s vdi-lib-perl-utils/lib/perl/VdiPerlUtils.pm lib/perl
+ ln -s lib-perl-dbi-utils/src/perl/DbiBatchExecutor.pm lib/perl
 
  comment out --> #use lib "$ENV{GUS_HOME}/lib/perl";
 
@@ -20,7 +22,7 @@ For local dev:
 
 use strict;
 
-my @envVars = ('DB_HOST', 'DB_PORT', 'DB_NAME', 'DB_USER', 'DB_PASS', 'DB_SCHEMA', 'DATA_FILES');
+my @envVars = ('DB_HOST', 'DB_PORT', 'DB_NAME', 'DB_USER', 'DB_PASS', 'DB_SCHEMA', 'DATA_FILES', 'PROJECT_ID');
 
 my ($userDatasetId, $inputDir) = @ARGV;
 
@@ -35,6 +37,7 @@ my %requiredEnvVars = ('DB_HOST' => $ENV{DB_HOST},
                     'DB_PASS' => $ENV{DB_PASS},
                     'DB_SCHEMA' => $ENV{DB_SCHEMA},
                     'DATA_FILES' => $ENV{DATA_FILES},
+                    'PROJECT_ID' => $ENV{PROJECT_ID},
                     'INPUT_DIR' => $inputDir,
 #		    'DRYRUN' => 1,
 		    'USER_DATASET_ID' => $userDatasetId
@@ -44,18 +47,24 @@ my $metadata = getMetadata("$inputDir/vdi-meta.json");
 
 my $type = $metadata->{type} && $metadata->{type}->{name};
 
+my $dbh = &getDbh();
+$dbh->{RaiseError} = 1;
+$dbh->{AutoCommit} = 0;
+
 validateRnaseqrc($inputDir) if ($type eq 'rnaseqrc');
-my $inferredOrganisms = validatePhenotype($inputDir) if ($type eq 'phenotype');
+my $inferredOrganisms = validatePhenotype($dbh, $inputDir, %requiredEnvVars{'PROJECT_ID'}) if ($type eq 'phenotype');
 
 my $installer = ApiCommonData::Load::InstallEdaStudyFromArtifacts->new(\%requiredEnvVars, $inferredOrganisms);
 
-$installer->installData();
+#$installer->installData();
 
 # union dataset's attributegraph and attributevalue tables into shared tables, for access by wdk model.
+$dbh->{AutoCommit} = 1;
 writeToUnionTables($userDatasetId,
 		   $type,
 		   $installer->getConfigsArrayFromInstallJsonFile(),
-		   \%requiredEnvVars)
+		   \%requiredEnvVars,
+		   $dbh)
   if ($type eq 'phenotype');
 
 #####################################################################################################
@@ -65,7 +74,8 @@ sub writeToUnionTables {
   my ($datasetId,
       $type,
       $configsArray,    # derived from install.json file
-      $requiredEnvVars) = @_;  # db connect info from env vars
+      $requiredEnvVars,
+      $dbh) = @_;  # db connect info from env vars
 
   my @sourceTableNames;
   foreach my $config (@$configsArray) {
@@ -75,8 +85,6 @@ sub writeToUnionTables {
   }
 
   die "Dataset has more than one entity. Not allowed for dataset type $type. Found these tables: " . join(', ', @sourceTableNames) if scalar(@sourceTableNames != 2);
-
-  my $dbh = &getDbh();
 
   my $schema = $requiredEnvVars->{DB_SCHEMA};
   my $entityId = findEntityId($dbh, $schema, $userDatasetId);
@@ -97,7 +105,8 @@ sub writeToUnionTables {
          select '$datasetId' as user_dataset_id, '$entityId' as entity_stable_id, attribute_stable_id, string_value, number_value, date_value from $schema.$tableNm
 ";
     }
-    $dbh->do($sql);
+    print STDERR "$sql\n\n";
+#    $dbh->do($sql);
   }
 }
 
@@ -119,52 +128,17 @@ sub findEntityId {
   return $entityId;
 }
 
-######################################################################################################
-
-sub usage {
-
-  my $envStr = '$' . join(", \$", @envVars);
-
-  die "
-Install an IsaSimple user dataset into the VDI dataset schema.
-
-Usage: install-data vdi_dataset_id files_dir
-
-Where:
-  vdi_dataset_id:  a vdi user dataset id
-  files_dir:       a directory containing an install.json manifest file, including details of table configurations, and *.cache tables holding tabular data.
-
-Env: $envStr
-
-";
-}
-
 # looks in the attribute graphs file.  expects the last field to be the vocab (gene ids), in the row with VEUPATHDB_GENE_ID
 sub validateRnaseqrc {
   my ($inputDir) = @_;
-  
-  my @files = glob("$inputDir/attributegraph_*_HTSeqcnts.cache");
-  die "Did not find exactly one attributegraph_*_HTSeqcnts.cache file in '$inputDir'\n" unless @files == 1;
-  my $agFile = $files[0];
+
   my $refGenome = getRefGenome("$inputDir/vdi-meta.json");
   my $refGeneIds = getRefGenomeGeneIds($refGenome);
 
-  open(my $fh, '<', $agFile) or die "Can't open '$agFile': $!\n";
-
-  my @inputGeneIds;
-  while (my $line = <$fh>) {
-    chomp $line;
-    my @fields = split /\t/, $line;
-    next unless grep { $_ eq 'VEUPATHDB_GENE_ID' } @fields;
-    @inputGeneIds = @{ decode_json($fields[-1]) };
-    last;
-  }
-  close($fh);
-
-  die "No VEUPATHDB_GENE_ID line found in '$agFile'\n" unless @inputGeneIds;
+  my $inputGeneIds = findDatasetGeneIds($inputDir, 'attributegraph_*_HTSeqcnts.cache');
 
   my @notGeneIds;
-  foreach my $inputGene (@inputGeneIds) {
+  foreach my $inputGene (@$inputGeneIds) {
     push (@notGeneIds, $inputGene) unless $refGeneIds->{$inputGene};
     last if scalar(@notGeneIds) >= 10;
   }
@@ -193,3 +167,111 @@ sub  getRefGenomeGeneIds {
   
   return $geneIds;
 }
+
+sub validatePhenotype {
+  my ($dbh, $inputDir, $projectId) = @_;
+  
+  my $inputGeneIds = findDatasetGeneIds($inputDir, 'attributegraph_*.cache');
+
+  # write user's IDs to temp table
+  my $tmpTblNm = "UdInputIds_$$";
+  my $idColName = 'input_id';
+  writeUdIdsToTempTable($dbh, $inputGeneIds, $tmpTblNm, $idColName);
+
+  my $sql = "
+select organism, org_abbrev, count(source_id)
+from apidbtuning.geneattributes ga, $tmpTblNm t
+where ga.source_id = t.$idColName
+and ga.project_id = '$projectId'
+group by organism, org_abbrev
+";
+
+  my $sth = $dbh->prepare($sql);
+  
+  $sth->execute();
+
+  my @organisms;
+  my @organismStrings;
+  my $totalValidCount;
+  while (my ($organismName, $orgAbbrev, $count) = $sth->fetchrow_array()) {
+    push(@organismStrings, "$organismName: $count");
+    my %org = (name => $organismName, abbrev => $orgAbbrev, count => $count);
+    push(@organisms, \%org);
+    $totalValidCount += $count;
+  }
+
+  my $orgsString = join(", ", @organismStrings);
+
+  my $missingCount = scalar(@$inputGeneIds) - $totalValidCount;
+
+  if ($missingCount) {
+    my $sql = "
+select input_id
+from $tmpTblNm t
+where input_id not in (
+ select ga.source_id
+ from apidbtuning.geneattributes ga
+ where ga.project_id = '$projectId'
+) limit 10
+";
+
+    my $sth = $dbh->prepare($sql);
+  
+    $sth->execute();
+
+    my @exampleMissingIds;
+    while (my ($missingId) = $sth->fetchrow_array()) {
+      push(@exampleMissingIds, $missingId);
+    }
+    my $foundString = "\n$totalValidCount input IDs were successfully mapped to: $orgsString";
+    my $examplesStr = join(", ", @exampleMissingIds);
+  
+    validationError("$missingCount of the input IDs are not found in $projectId. Some examples are: $examplesStr.$foundString") if $missingCount;
+  }
+}
+
+# discover the IDs in the VEUPATHDB_GENE_ID variable in an attributegraph cache file.
+# use regex glob to find the correct file
+sub findDatasetGeneIds {
+  my ($inputDir, $agFileGlob) = @_;
+  
+  my @files = glob("$inputDir/$agFileGlob");
+  die "Did not find exactly one $agFileGlob file in '$inputDir'\n" unless @files == 1;
+  my $agFile = $files[0];
+
+  open(my $fh, '<', $agFile) or die "Can't open '$agFile': $!\n";
+
+  my @inputGeneIds;
+  while (my $line = <$fh>) {
+    chomp $line;
+    my @fields = split /\t/, $line;
+    next unless grep { $_ eq 'VEUPATHDB_GENE_ID' } @fields;
+    @inputGeneIds = @{ decode_json($fields[-1]) };
+    last;
+  }
+  close($fh);
+
+  die "No VEUPATHDB_GENE_ID line found in '$agFile'\n" unless @inputGeneIds;
+
+  return \@inputGeneIds;
+}
+
+sub usage {
+
+  my $envStr = '$' . join(", \$", @envVars);
+
+  die "
+Install an IsaSimple user dataset into the VDI dataset schema.
+
+Usage: install-data vdi_dataset_id files_dir
+
+Where:
+  vdi_dataset_id:  a vdi user dataset id
+  files_dir:       a directory containing an install.json manifest file, including details of table configurations, and *.cache tables holding tabular data.
+
+Env: $envStr
+
+";
+}
+
+
