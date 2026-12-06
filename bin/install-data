@@ -47,92 +47,36 @@ my $metadata = getMetadata("$inputDir/vdi-meta.json");
 
 my $type = $metadata->{type} && $metadata->{type}->{name};
 
-my $dbh = &getDbh();
-$dbh->{RaiseError} = 1;
-$dbh->{AutoCommit} = 0;
-
-validateRnaseqrc($inputDir) if ($type eq 'rnaseqrc');
-my $inferredOrganisms;
-$inferredOrganisms = validatePhenotype($dbh, $inputDir, $requiredEnvVars{'PROJECT_ID'}) if ($type eq 'phenotype');
-
 my $installer = ApiCommonData::Load::InstallEdaStudyFromArtifacts->new(\%requiredEnvVars);
 
-#$installer->installData();
+if ($type eq 'rnaseqrc') {
+  validateRnaseqrc($inputDir);
+  $installer->installData();
+} elsif ($type eq 'phenotype') {
+  my $dbh = &getDbh();
 
-# union dataset's attributegraph and attributevalue tables into shared tables, for access by wdk model.
-$dbh->{AutoCommit} = 1;
-writeToUnionTables($userDatasetId,
-		   $type,
-		   $installer->getConfigsArrayFromInstallJsonFile("$inputDir/install.json"),
-		   \%requiredEnvVars,
-		   $dbh)
-  if ($type eq 'phenotype');
+  my $inferredOrganisms = validatePhenotype($dbh, $inputDir, $requiredEnvVars{'PROJECT_ID'});
+#  $installer->installData();
 
+  # union dataset's attributegraph and attributevalue tables into shared tables, for access by wdk model.
+  writeToUnionTables($userDatasetId,
+		     $type,
+		     $installer->getConfigsArrayFromInstallJsonFile("$inputDir/install.json"),
+		     \%requiredEnvVars,
+		     $dbh);
+
+  my @orgAbbrevs = map { $_->{abbrev} } @$inferredOrganisms;
+  writeInferredOrganisms($dbh, $requiredEnvVars{DB_SCHEMA}, $userDatasetId, \@orgAbbrevs);
+}
 #####################################################################################################
 #####################################################################################################
-
-sub writeToUnionTables {
-  my ($datasetId,
-      $type,
-      $configsArray,    # derived from install.json file
-      $requiredEnvVars,
-      $dbh) = @_;  # db connect info from env vars
-
-  my @sourceTableNames;
-  foreach my $config (@$configsArray) {
-    my $name = $config->{name};
-    next if $config->{type} ne 'table';
-    push(@sourceTableNames, $name) if $config->{type} eq 'table' && ($name =~ /^attributegraph/i || $name =~ /^attributevalue/i);
-  }
-
-  die "Dataset has more than one entity. Not allowed for dataset type $type. Found these tables: " . join(', ', @sourceTableNames) if scalar(@sourceTableNames) != 2;
-
-  my $schema = $requiredEnvVars->{DB_SCHEMA};
-  my $entityId = findEntityId($dbh, $schema, $datasetId);
-
-  foreach my $tableNm (@sourceTableNames) {
-    my $sql;
-    if ($tableNm =~ /attributegraph/) {
-      # only capture columns the apicommon model does/might need.
-      $sql =
-	"insert into $schema.attributegraph(user_dataset_id, entity_stable_id, attribute_stable_id, data_type, definition, display_name, hidden, is_multi_valued, units)
-         select '$datasetId' as user_dataset_id, '$entityId' as entity_stable_id, stable_id as attribute_stable_id, data_type, definition, display_name, hidden, is_multi_valued, units from $schema.$tableNm
-";
-    } else {
-      $sql =
-	"insert into $schema.attributevalue(user_dataset_id, entity_stable_id, attribute_stable_id, string_value, number_value, date_value)
-         select '$datasetId' as user_dataset_id, '$entityId' as entity_stable_id, attribute_stable_id, string_value, number_value, date_value from $schema.$tableNm
-";
-    }
-    print STDERR "$sql\n\n";
-#    $dbh->do($sql);
-  }
-}
-
-sub findEntityId {
-  my ($dbh, $schema, $userDatasetId) = @_;
-
-  my $sql = "
-    SELECT e.stable_id
-    FROM   $schema.study s
-    JOIN   $schema.entitytypegraph e
-           ON e.study_stable_id = s.stable_id
-    WHERE  s.user_dataset_id = '$userDatasetId'
-";
-
-  my $sth = $dbh->prepare($sql);
-  $sth->execute();
-  my ($entityId) = $sth->fetchrow_array();
-  die "Can't find entity stable_id" unless $entityId;
-  return $entityId;
-}
 
 # looks in the attribute graphs file.  expects the last field to be the vocab (gene ids), in the row with VEUPATHDB_GENE_ID
 sub validateRnaseqrc {
-  my ($inputDir) = @_;
+  my ($dbh, $inputDir) = @_;
 
   my $refGenome = getRefGenome("$inputDir/vdi-meta.json");
-  my $refGeneIds = getRefGenomeGeneIds($refGenome);
+  my $refGeneIds = getRefGenomeGeneIds($dbh, $refGenome);
 
   my $inputGeneIds = findDatasetGeneIds($inputDir, 'attributegraph_*_HTSeqcnts.cache');
 
@@ -142,29 +86,6 @@ sub validateRnaseqrc {
     last if scalar(@notGeneIds) >= 10;
   }
   validationError("The HTSeqs count file contains gene IDs that are not in our current version of the '$refGenome' genome annotation. For example: " . join(', ', @notGeneIds) ) if (scalar(@notGeneIds));
-}
-
-sub  getRefGenomeGeneIds {
-  my ($orgNameForFiles) = @_;
-
-  my $dbh = getDbh();
-
-  my $orgAbbrev = getOrgAbbrev($dbh, $orgNameForFiles);
-
-  my $sql = "select source_id from webready.geneattributes_p where org_abbrev = ?";
-
-  print STDERR "execute query to find gene ids for $orgNameForFiles\n";
-  my $sh = $dbh->prepare($sql);
-  $sh->execute($orgAbbrev);
-
-  my $geneIds = {};
-  while (my ($sourceId) = $sh->fetchrow_array()) {
-    $geneIds->{$sourceId} = 1;
-  }
-  $sh->finish();
-  $dbh->disconnect();
-  
-  return $geneIds;
 }
 
 sub validatePhenotype {
@@ -191,9 +112,9 @@ group by organism, org_abbrev
 
   my @organisms;
   my @organismStrings;
-  my $totalValidCount;
+  my $totalValidCount = 0;
   while (my ($organismName, $orgAbbrev, $count) = $sth->fetchrow_array()) {
-    push(@organismStrings, "$organismName: $count");
+    push(@organismStrings, "$organismName ($count)");
     my %org = (name => $organismName, abbrev => $orgAbbrev, count => $count);
     push(@organisms, \%org);
     $totalValidCount += $count;
@@ -207,10 +128,11 @@ group by organism, org_abbrev
     my $sql = "
 select input_id
 from $tmpTblNm t
-where input_id not in (
- select ga.source_id
- from apidbtuning.geneattributes ga
- where ga.project_id = '$projectId'
+where not exists (
+  select 1
+  from apidbtuning.geneattributes ga
+  where ga.source_id = t.input_id
+  and ga.project_id = '$projectId'
 ) limit 10
 ";
 
@@ -253,7 +175,68 @@ sub findDatasetGeneIds {
 
   die "No VEUPATHDB_GENE_ID line found in '$agFile'\n" unless @inputGeneIds;
 
+  my %seen;
+  foreach my $geneId (@inputGeneIds) {
+    validationError("Duplicate gene ID found in the dataset: $geneId") if $seen{$geneId}++;
+  }
+
   return \@inputGeneIds;
+}
+
+sub writeToUnionTables {
+  my ($datasetId,
+      $type,
+      $configsArray,    # derived from install.json file
+      $requiredEnvVars,
+      $dbh) = @_;  # db connect info from env vars
+
+  my @sourceTableNames;
+  foreach my $config (@$configsArray) {
+    my $name = $config->{name};
+    next if $config->{type} ne 'table';
+    push(@sourceTableNames, $name) if $config->{type} eq 'table' && ($name =~ /^attributegraph/i || $name =~ /^attributevalue/i);
+  }
+
+  die "Dataset has more than one entity. Not allowed for dataset type $type. Found these tables: " . join(', ', @sourceTableNames) if scalar(@sourceTableNames) != 2;
+
+  my $schema = $requiredEnvVars->{DB_SCHEMA};
+  my $entityId = findEntityId($dbh, $schema, $datasetId);
+
+  foreach my $tableNm (@sourceTableNames) {
+    my $sql;
+    if ($tableNm =~ /attributegraph/i) {
+      # only capture columns the apicommon model does/might need.
+      $sql =
+	"insert into $schema.ud_attributegraph(user_dataset_id, entity_stable_id, attribute_stable_id, data_type, definition, display_name, hidden, is_multi_valued, units)
+         select '$datasetId' as user_dataset_id, '$entityId' as entity_stable_id, stable_id as attribute_stable_id, data_type, definition, display_name, hidden, is_multi_valued, units from $schema.$tableNm
+";
+    } else {
+      $sql =
+	"insert into $schema.ud_attributevalue(user_dataset_id, entity_stable_id, attribute_stable_id, string_value, number_value, date_value)
+         select '$datasetId' as user_dataset_id, '$entityId' as entity_stable_id, attribute_stable_id, string_value, number_value, date_value from $schema.$tableNm
+";
+    }
+    print STDERR "$sql\n\n";
+#    $dbh->do($sql);
+  }
+}
+
+sub findEntityId {
+  my ($dbh, $schema, $userDatasetId) = @_;
+
+  my $sql = "
+    SELECT e.stable_id
+    FROM   $schema.study s
+    JOIN   $schema.entitytypegraph e
+           ON e.study_stable_id = s.stable_id
+    WHERE  s.user_dataset_id = '$userDatasetId'
+";
+
+  my $sth = $dbh->prepare($sql);
+  $sth->execute();
+  my ($entityId) = $sth->fetchrow_array();
+  die "Can't find entity stable_id" unless $entityId;
+  return $entityId;
 }
 
 sub usage {
