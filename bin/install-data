@@ -52,9 +52,10 @@ $dbh->{RaiseError} = 1;
 $dbh->{AutoCommit} = 0;
 
 validateRnaseqrc($inputDir) if ($type eq 'rnaseqrc');
-my $inferredOrganisms = validatePhenotype($dbh, $inputDir, %requiredEnvVars{'PROJECT_ID'}) if ($type eq 'phenotype');
+my $inferredOrganisms;
+$inferredOrganisms = validatePhenotype($dbh, $inputDir, $requiredEnvVars{'PROJECT_ID'}) if ($type eq 'phenotype');
 
-my $installer = ApiCommonData::Load::InstallEdaStudyFromArtifacts->new(\%requiredEnvVars, $inferredOrganisms);
+my $installer = ApiCommonData::Load::InstallEdaStudyFromArtifacts->new(\%requiredEnvVars);
 
 #$installer->installData();
 
@@ -62,7 +63,7 @@ my $installer = ApiCommonData::Load::InstallEdaStudyFromArtifacts->new(\%require
 $dbh->{AutoCommit} = 1;
 writeToUnionTables($userDatasetId,
 		   $type,
-		   $installer->getConfigsArrayFromInstallJsonFile(),
+		   $installer->getConfigsArrayFromInstallJsonFile("$inputDir/install.json"),
 		   \%requiredEnvVars,
 		   $dbh)
   if ($type eq 'phenotype');
@@ -84,10 +85,10 @@ sub writeToUnionTables {
     push(@sourceTableNames, $name) if $config->{type} eq 'table' && ($name =~ /^attributegraph/i || $name =~ /^attributevalue/i);
   }
 
-  die "Dataset has more than one entity. Not allowed for dataset type $type. Found these tables: " . join(', ', @sourceTableNames) if scalar(@sourceTableNames != 2);
+  die "Dataset has more than one entity. Not allowed for dataset type $type. Found these tables: " . join(', ', @sourceTableNames) if scalar(@sourceTableNames) != 2;
 
   my $schema = $requiredEnvVars->{DB_SCHEMA};
-  my $entityId = findEntityId($dbh, $schema, $userDatasetId);
+  my $entityId = findEntityId($dbh, $schema, $datasetId);
 
   foreach my $tableNm (@sourceTableNames) {
     my $sql;
@@ -98,8 +99,6 @@ sub writeToUnionTables {
          select '$datasetId' as user_dataset_id, '$entityId' as entity_stable_id, stable_id as attribute_stable_id, data_type, definition, display_name, hidden, is_multi_valued, units from $schema.$tableNm
 ";
     } else {
-      $tableNm =~ /^\w+_\w+_(\S+)$/ or die "Can't find entity suffix from table $tableNm";
-      my $entityId = "$1_stable_id";  # unfortunately, this table names its entity_stable_id idiosyncratically like this: phenotyp_stable_id
       $sql =
 	"insert into $schema.attributevalue(user_dataset_id, entity_stable_id, attribute_stable_id, string_value, number_value, date_value)
          select '$datasetId' as user_dataset_id, '$entityId' as entity_stable_id, attribute_stable_id, string_value, number_value, date_value from $schema.$tableNm
@@ -228,6 +227,7 @@ where input_id not in (
   
     validationError("$missingCount of the input IDs are not found in $projectId. Some examples are: $examplesStr.$foundString") if $missingCount;
   }
+  return \@organisms;
 }
 
 # discover the IDs in the VEUPATHDB_GENE_ID variable in an attributegraph cache file.
