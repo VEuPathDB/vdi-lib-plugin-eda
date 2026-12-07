@@ -1,15 +1,12 @@
 #!/usr/bin/perl
 use lib "$ENV{GUS_HOME}/lib/perl";
-use ApiCommonData::Load::InstallEdaStudyFromArtifacts;
-
-# use these for local dev
-#use FindBin;
+#use FindBin;             # for dev copy the lib file to lib/perl/ and uncomment these 2 lines
 #use lib "$FindBin::Bin/../lib/perl";
-#use InstallEdaStudyFromArtifacts;
+use ApiCommonData::Load::InstallEdaStudyFromArtifacts;
 
 use strict;
 
-my @envVars = ('DB_HOST', 'DB_PORT', 'DB_NAME', 'DB_PLATFORM', 'DB_USER', 'DB_PASS', 'DB_SCHEMA', 'DATA_FILES');
+my @envVars = ('DB_HOST', 'DB_PORT', 'DB_NAME', 'DB_USER', 'DB_PASS', 'DB_SCHEMA', 'DATA_FILES');
 
 my ($userDatasetId) = @ARGV;
 
@@ -22,7 +19,6 @@ my $dataFiles = $ENV{DATA_FILES};
 my %requiredVars = ('DB_HOST' => $ENV{DB_HOST}, 
                     'DB_PORT' => $ENV{DB_PORT}, 
                     'DB_NAME' => $ENV{DB_NAME}, 
-                    'DB_PLATFORM' => $ENV{DB_PLATFORM}, 
                     'DB_USER' => $ENV{DB_USER}, 
                     'DB_PASS' => $ENV{DB_PASS}, 
                     'DB_SCHEMA' => $ENV{DB_SCHEMA}, 
@@ -34,7 +30,34 @@ my %requiredVars = ('DB_HOST' => $ENV{DB_HOST},
 
 my $installer = ApiCommonData::Load::InstallEdaStudyFromArtifacts->new(\%requiredVars);
 
+# back out rows written by install-data to auxiliary tables.
+# harmless if no rows match.  Done first because uninstallData() may exit early.
+print STDERR "Deleting from auxiliary tables\n";
+deleteFromAuxTables($installer->getDbh(), $ENV{DB_SCHEMA}, $userDatasetId);
+
+print STDERR "Deleting from EDA tables\n";
 $installer->uninstallData();
+
+print STDERR "Done\n";
+
+sub deleteFromAuxTables {
+  my ($dbh, $schema, $datasetId) = @_;
+
+  $dbh->begin_work();
+  eval {
+    foreach my $table ('ud_attributegraph', 'ud_attributevalue', 'ud_IdInferredOrganisms') {
+      my $sql = "delete from $schema.$table where user_dataset_id = ?";
+      print STDERR "RUNNING SQL: $sql  (user_dataset_id = $datasetId)\n";
+      $dbh->do($sql, undef, $datasetId);
+    }
+    $dbh->commit();
+    1;
+  } or do {
+    my $err = $@;
+    $dbh->rollback();
+    die $err;
+  };
+}
 
 sub usage {
 

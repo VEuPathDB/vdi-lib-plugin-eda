@@ -1,17 +1,28 @@
 #!/usr/bin/perl
-use lib "$ENV{GUS_HOME}/lib/perl";
-use ApiCommonData::Load::InstallEdaStudyFromArtifacts;
 use FindBin;
 use lib "$FindBin::Bin/../lib/perl";
 use VdiPerlUtils;
 use JSON;
+use lib "$ENV{GUS_HOME}/lib/perl";
+use ApiCommonData::Load::InstallEdaStudyFromArtifacts;
+use Data::Dumper;
 
-# use this for local dev
-#use InstallEdaStudyFromArtifacts;
+=pod
+
+For local dev:
+ mkdir -p lib/perl/ApiCommonData/Load  (ignored by git)
+ ln -s ApiCommonData/Load/lib/perl/InstallEdaStudyFromArtifacts.pm lib/perl/ApiCommonData/Load
+ ln -s ApiCommonData/Load/lib/perl/Psql.pm lib/perl/ApiCommonData/Load
+ ln -s vdi-lib-perl-utils/lib/perl/VdiPerlUtils.pm lib/perl
+ ln -s lib-perl-dbi-utils/src/perl/DbiBatchExecutor.pm lib/perl
+
+ comment out --> #use lib "$ENV{GUS_HOME}/lib/perl";
+
+=cut
 
 use strict;
 
-my @envVars = ('DB_HOST', 'DB_PORT', 'DB_NAME', 'DB_USER', 'DB_PASS', 'DB_SCHEMA', 'DATA_FILES');
+my @envVars = ('DB_HOST', 'DB_PORT', 'DB_NAME', 'DB_USER', 'DB_PASS', 'DB_SCHEMA', 'DATA_FILES', 'PROJECT_ID');
 
 my ($userDatasetId, $inputDir) = @ARGV;
 
@@ -19,13 +30,14 @@ usage() unless scalar(@ARGV) == 2;
 
 for my $envVar (@envVars) { die "Missing env variable '$envVar'\n" unless $ENV{$envVar}; }
 
-my %requiredVars = ('DB_HOST' => $ENV{DB_HOST},
+my %requiredEnvVars = ('DB_HOST' => $ENV{DB_HOST},
                     'DB_PORT' => $ENV{DB_PORT},
                     'DB_NAME' => $ENV{DB_NAME},
                     'DB_USER' => $ENV{DB_USER},
                     'DB_PASS' => $ENV{DB_PASS},
                     'DB_SCHEMA' => $ENV{DB_SCHEMA},
                     'DATA_FILES' => $ENV{DATA_FILES},
+                    'PROJECT_ID' => $ENV{PROJECT_ID},
                     'INPUT_DIR' => $inputDir,
 #		    'DRYRUN' => 1,
 		    'USER_DATASET_ID' => $userDatasetId
@@ -33,13 +45,205 @@ my %requiredVars = ('DB_HOST' => $ENV{DB_HOST},
 
 my $metadata = getMetadata("$inputDir/vdi-meta.json");
 
-validateRnaseqrc($inputDir) if ($metadata->{type} && $metadata->{type}->{name} eq 'rnaseqrc');
+my $type = $metadata->{type} && $metadata->{type}->{name};
 
-my $installer = ApiCommonData::Load::InstallEdaStudyFromArtifacts->new(\%requiredVars);
+my $installer = ApiCommonData::Load::InstallEdaStudyFromArtifacts->new(\%requiredEnvVars);
 
-$installer->installData();
+if ($type eq 'rnaseqrc') {
+  validateRnaseqrc($inputDir);
+  $installer->installData();
+} elsif ($type eq 'phenotype') {
+  my $dbh = &getDbh();
 
-######################################################################################################
+  my $inferredOrganisms = validatePhenotype($dbh, $inputDir, $requiredEnvVars{'PROJECT_ID'});
+  $installer->installData();
+
+  # union dataset's attributegraph and attributevalue tables into shared tables, for access by wdk model.
+  writeToUnionTables($userDatasetId,
+		     $type,
+		     $installer->getConfigsArrayFromInstallJsonFile("$inputDir/install.json"),
+		     \%requiredEnvVars,
+		     $dbh);
+
+  my @orgAbbrevs = map { $_->{abbrev} } @$inferredOrganisms;
+  writeInferredOrganisms($dbh, $requiredEnvVars{DB_SCHEMA}, $userDatasetId, \@orgAbbrevs);
+  my $totalMapped = 0;
+  $totalMapped += $_->{count} for @$inferredOrganisms;
+  my $orgsStr = join(", ", map { "$_->{name} ($_->{count})" } @$inferredOrganisms);
+  my $successMsg = "$totalMapped input IDs were successfully mapped to: $orgsStr. The dataset has been loaded.\n";
+  print STDERR $successMsg;
+  
+}
+#####################################################################################################
+#####################################################################################################
+
+# looks in the attribute graphs file.  expects the last field to be the vocab (gene ids), in the row with VEUPATHDB_GENE_ID
+sub validateRnaseqrc {
+  my ($dbh, $inputDir) = @_;
+
+  my $refGenome = getRefGenome("$inputDir/vdi-meta.json");
+  my $refGeneIds = getRefGenomeGeneIds($dbh, $refGenome);
+
+  my $inputGeneIds = findDatasetGeneIds($inputDir, 'attributegraph_*_HTSeqcnts.cache');
+
+  my @notGeneIds;
+  foreach my $inputGene (@$inputGeneIds) {
+    push (@notGeneIds, $inputGene) unless $refGeneIds->{$inputGene};
+    last if scalar(@notGeneIds) >= 10;
+  }
+  validationError("The HTSeqs count file contains gene IDs that are not in our current version of the '$refGenome' genome annotation. For example: " . join(', ', @notGeneIds) ) if (scalar(@notGeneIds));
+}
+
+sub validatePhenotype {
+  my ($dbh, $inputDir, $projectId) = @_;
+  
+  my $inputGeneIds = findDatasetGeneIds($inputDir, 'attributegraph_*.cache');
+
+  # write user's IDs to temp table
+  my $tmpTblNm = "UdInputIds_$$";
+  my $idColName = 'input_id';
+  writeUdIdsToTempTable($dbh, $inputGeneIds, $tmpTblNm, $idColName);
+
+  my $sql = "
+select organism, org_abbrev, count(source_id)
+from apidbtuning.geneattributes ga, $tmpTblNm t
+where ga.source_id = t.$idColName
+and ga.project_id = '$projectId'
+group by organism, org_abbrev
+";
+
+  my $sth = $dbh->prepare($sql);
+  
+  $sth->execute();
+
+  my @organisms;
+  my @organismStrings;
+  my $totalValidCount = 0;
+  while (my ($organismName, $orgAbbrev, $count) = $sth->fetchrow_array()) {
+    push(@organismStrings, "$organismName ($count)");
+    my %org = (name => $organismName, abbrev => $orgAbbrev, count => $count);
+    push(@organisms, \%org);
+    $totalValidCount += $count;
+  }
+
+  my $orgsString = join(", ", @organismStrings);
+
+  my $missingCount = scalar(@$inputGeneIds) - $totalValidCount;
+
+  if ($missingCount) {
+    my $sql = "
+select input_id
+from $tmpTblNm t
+where not exists (
+  select 1
+  from apidbtuning.geneattributes ga
+  where ga.source_id = t.input_id
+  and ga.project_id = '$projectId'
+) limit 10
+";
+
+    my $sth = $dbh->prepare($sql);
+  
+    $sth->execute();
+
+    my @exampleMissingIds;
+    while (my ($missingId) = $sth->fetchrow_array()) {
+      push(@exampleMissingIds, $missingId);
+    }
+    my $foundString = "\n$totalValidCount input IDs were successfully mapped to: $orgsString";
+    my $examplesStr = join(", ", @exampleMissingIds);
+  
+    validationError("$missingCount of the input IDs are not found in $projectId. Some examples are: $examplesStr.$foundString") if $missingCount;
+  }
+  return \@organisms;
+}
+
+# discover the IDs in the VEUPATHDB_GENE_ID variable in an attributegraph cache file.
+# use regex glob to find the correct file
+sub findDatasetGeneIds {
+  my ($inputDir, $agFileGlob) = @_;
+  
+  my @files = glob("$inputDir/$agFileGlob");
+  die "Did not find exactly one $agFileGlob file in '$inputDir'\n" unless @files == 1;
+  my $agFile = $files[0];
+
+  open(my $fh, '<', $agFile) or die "Can't open '$agFile': $!\n";
+
+  my @inputGeneIds;
+  while (my $line = <$fh>) {
+    chomp $line;
+    my @fields = split /\t/, $line;
+    next unless grep { $_ eq 'VEUPATHDB_GENE_ID' } @fields;
+    @inputGeneIds = @{ decode_json($fields[-1]) };
+    last;
+  }
+  close($fh);
+
+  die "No VEUPATHDB_GENE_ID line found in '$agFile'\n" unless @inputGeneIds;
+
+  my %seen;
+  foreach my $geneId (@inputGeneIds) {
+    validationError("Duplicate gene ID found in the dataset: $geneId") if $seen{$geneId}++;
+  }
+
+  return \@inputGeneIds;
+}
+
+sub writeToUnionTables {
+  my ($datasetId,
+      $type,
+      $configsArray,    # derived from install.json file
+      $requiredEnvVars,
+      $dbh) = @_;  # db connect info from env vars
+
+  my @sourceTableNames;
+  foreach my $config (@$configsArray) {
+    my $name = $config->{name};
+    next if $config->{type} ne 'table';
+    push(@sourceTableNames, $name) if $config->{type} eq 'table' && ($name =~ /^attributegraph/i || $name =~ /^attributevalue/i);
+  }
+
+  die "Dataset has more than one entity. Not allowed for dataset type $type. Found these tables: " . join(', ', @sourceTableNames) if scalar(@sourceTableNames) != 2;
+
+  my $schema = $requiredEnvVars->{DB_SCHEMA};
+  my $entityId = findEntityId($dbh, $schema, $datasetId);
+
+  foreach my $tableNm (@sourceTableNames) {
+    my $sql;
+    if ($tableNm =~ /attributegraph/i) {
+      # only capture columns the apicommon model does/might need.
+      $sql =
+	"insert into $schema.ud_attributegraph(user_dataset_id, entity_stable_id, stable_id, data_type, definition, display_name, hidden, is_multi_valued, unit)
+         select '$datasetId' as user_dataset_id, '$entityId' as entity_stable_id, stable_id, data_type, definition, display_name, hidden, is_multi_valued, unit from $schema.$tableNm
+";
+    } else {
+      $sql =
+	"insert into $schema.ud_attributevalue(user_dataset_id, entity_stable_id, attribute_stable_id, string_value, number_value, date_value)
+         select '$datasetId' as user_dataset_id, '$entityId' as entity_stable_id, attribute_stable_id, string_value, number_value, date_value from $schema.$tableNm
+";
+    }
+    print STDERR "$sql\n\n";
+    $dbh->do($sql);
+  }
+}
+
+sub findEntityId {
+  my ($dbh, $schema, $userDatasetId) = @_;
+
+  my $sql = "
+    SELECT e.stable_id
+    FROM   $schema.study s
+    JOIN   $schema.entitytypegraph e
+           ON e.study_stable_id = s.stable_id
+    WHERE  s.user_dataset_id = '$userDatasetId'
+";
+
+  my $sth = $dbh->prepare($sql);
+  $sth->execute();
+  my ($entityId) = $sth->fetchrow_array();
+  die "Can't find entity stable_id" unless $entityId;
+  return $entityId;
+}
 
 sub usage {
 
@@ -59,57 +263,4 @@ Env: $envStr
 ";
 }
 
-# looks in the attribute graphs file.  expects the last field to be the vocab (gene ids), in the row with VEUPATHDB_GENE_ID
-sub validateRnaseqrc {
-  my ($inputDir) = @_;
-  
-  my @files = glob("$inputDir/attributegraph_*_HTSeqcnts.cache");
-  die "Did not find exactly one attributegraph_*_HTSeqcnts.cache file in '$inputDir'\n" unless @files == 1;
-  my $agFile = $files[0];
-  my $refGenome = getRefGenome("$inputDir/vdi-meta.json");
-  my $refGeneIds = getRefGenomeGeneIds($refGenome);
 
-  open(my $fh, '<', $agFile) or die "Can't open '$agFile': $!\n";
-
-  my @inputGeneIds;
-  while (my $line = <$fh>) {
-    chomp $line;
-    my @fields = split /\t/, $line;
-    next unless grep { $_ eq 'VEUPATHDB_GENE_ID' } @fields;
-    @inputGeneIds = @{ decode_json($fields[-1]) };
-    last;
-  }
-  close($fh);
-
-  die "No VEUPATHDB_GENE_ID line found in '$agFile'\n" unless @inputGeneIds;
-
-  my @notGeneIds;
-  foreach my $inputGene (@inputGeneIds) {
-    push (@notGeneIds, $inputGene) unless $refGeneIds->{$inputGene};
-    last if scalar(@notGeneIds) >= 10;
-  }
-  validationError("The HTSeqs count file contains gene IDs that are not in our current version of the '$refGenome' genome annotation. For example: " . join(', ', @notGeneIds) ) if (scalar(@notGeneIds));
-}
-
-sub  getRefGenomeGeneIds {
-  my ($orgNameForFiles) = @_;
-
-  my $dbh = getDbh();
-
-  my $orgAbbrev = getOrgAbbrev($dbh, $orgNameForFiles);
-
-  my $sql = "select source_id from webready.geneattributes_p where org_abbrev = ?";
-
-  print STDERR "execute query to find gene ids for $orgNameForFiles\n";
-  my $sh = $dbh->prepare($sql);
-  $sh->execute($orgAbbrev);
-
-  my $geneIds = {};
-  while (my ($sourceId) = $sh->fetchrow_array()) {
-    $geneIds->{$sourceId} = 1;
-  }
-  $sh->finish();
-  $dbh->disconnect();
-  
-  return $geneIds;
-}
