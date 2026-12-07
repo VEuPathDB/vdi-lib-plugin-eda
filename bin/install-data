@@ -3,7 +3,7 @@ use FindBin;
 use lib "$FindBin::Bin/../lib/perl";
 use VdiPerlUtils;
 use JSON;
-#use lib "$ENV{GUS_HOME}/lib/perl";
+use lib "$ENV{GUS_HOME}/lib/perl";
 use ApiCommonData::Load::InstallEdaStudyFromArtifacts;
 use Data::Dumper;
 
@@ -56,7 +56,7 @@ if ($type eq 'rnaseqrc') {
   my $dbh = &getDbh();
 
   my $inferredOrganisms = validatePhenotype($dbh, $inputDir, $requiredEnvVars{'PROJECT_ID'});
-#  $installer->installData();
+  $installer->installData();
 
   # union dataset's attributegraph and attributevalue tables into shared tables, for access by wdk model.
   writeToUnionTables($userDatasetId,
@@ -67,6 +67,12 @@ if ($type eq 'rnaseqrc') {
 
   my @orgAbbrevs = map { $_->{abbrev} } @$inferredOrganisms;
   writeInferredOrganisms($dbh, $requiredEnvVars{DB_SCHEMA}, $userDatasetId, \@orgAbbrevs);
+  my $totalMapped = 0;
+  $totalMapped += $_->{count} for @$inferredOrganisms;
+  my $orgsStr = join(", ", map { "$_->{name} ($_->{count})" } @$inferredOrganisms);
+  my $successMsg = "$totalMapped input IDs were successfully mapped to: $orgsStr. The dataset has been loaded.\n";
+  print STDERR $successMsg;
+  
 }
 #####################################################################################################
 #####################################################################################################
@@ -207,8 +213,8 @@ sub writeToUnionTables {
     if ($tableNm =~ /attributegraph/i) {
       # only capture columns the apicommon model does/might need.
       $sql =
-	"insert into $schema.ud_attributegraph(user_dataset_id, entity_stable_id, attribute_stable_id, data_type, definition, display_name, hidden, is_multi_valued, units)
-         select '$datasetId' as user_dataset_id, '$entityId' as entity_stable_id, stable_id as attribute_stable_id, data_type, definition, display_name, hidden, is_multi_valued, units from $schema.$tableNm
+	"insert into $schema.ud_attributegraph(user_dataset_id, entity_stable_id, stable_id, data_type, definition, display_name, hidden, is_multi_valued, unit)
+         select '$datasetId' as user_dataset_id, '$entityId' as entity_stable_id, stable_id, data_type, definition, display_name, hidden, is_multi_valued, unit from $schema.$tableNm
 ";
     } else {
       $sql =
@@ -217,7 +223,7 @@ sub writeToUnionTables {
 ";
     }
     print STDERR "$sql\n\n";
-#    $dbh->do($sql);
+    $dbh->do($sql);
   }
 }
 
