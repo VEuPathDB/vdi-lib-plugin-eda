@@ -70,7 +70,7 @@ if ($type eq 'rnaseqrc') {
   my $totalMapped = 0;
   $totalMapped += $_->{count} for @$inferredOrganisms;
   my $orgsStr = join(", ", map { "$_->{name} ($_->{count})" } @$inferredOrganisms);
-  my $successMsg = "$totalMapped input IDs were successfully mapped to: $orgsStr. The dataset has been loaded.\n";
+  my $successMsg = "$totalMapped input IDs were successfully mapped to: $orgsStr.\n";
   print STDOUT $successMsg;
   
 }
