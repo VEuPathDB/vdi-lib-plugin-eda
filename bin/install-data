@@ -217,9 +217,11 @@ sub writeToUnionTables {
          select '$datasetId' as user_dataset_id, '$entityId' as entity_stable_id, stable_id, data_type, definition, display_name, hidden, is_multi_valued, unit from $schema.$tableNm
 ";
     } else {
+      $tableNm =~ /attributevalue_[^_]+_(\S+)/ || die "Can't find suffix in table '$tableNm'";
+      my $entityInstanceColName = $1 . "_stable_id";
       $sql =
-	"insert into $schema.ud_attributevalue(user_dataset_id, entity_stable_id, attribute_stable_id, string_value, number_value, date_value)
-         select '$datasetId' as user_dataset_id, '$entityId' as entity_stable_id, attribute_stable_id, string_value, number_value, date_value from $schema.$tableNm
+	"insert into $schema.ud_attributevalue(user_dataset_id, entity_instance_id, attribute_stable_id, string_value, number_value, date_value)
+         select '$datasetId' as user_dataset_id, $entityInstanceColName as entity_instance_id, attribute_stable_id, string_value, number_value, date_value from $schema.$tableNm
 ";
     }
     print STDERR "$sql\n\n";
@@ -227,6 +229,7 @@ sub writeToUnionTables {
   }
 }
 
+# find the entity stable_id. assumes a single entity dataset.
 sub findEntityId {
   my ($dbh, $schema, $userDatasetId) = @_;
 

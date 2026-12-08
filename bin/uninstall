@@ -1,7 +1,7 @@
 #!/usr/bin/perl
-use lib "$ENV{GUS_HOME}/lib/perl";
-#use FindBin;             # for dev copy the lib file to lib/perl/ and uncomment these 2 lines
-#use lib "$FindBin::Bin/../lib/perl";
+use FindBin;
+use lib "$FindBin::Bin/../lib/perl";
+use lib "$ENV{GUS_HOME}/lib/perl"; # for dev comment out this line
 use ApiCommonData::Load::InstallEdaStudyFromArtifacts;
 
 use strict;
