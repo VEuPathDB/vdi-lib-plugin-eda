@@ -107,7 +107,7 @@ sub validatePhenotype {
   my $sql = "
 select organism, org_abbrev, count(source_id)
 from apidbtuning.geneattributes ga, $tmpTblNm t
-where ga.source_id = t.$idColName
+where lower(ga.source_id) = lower(t.$idColName)
 and ga.project_id = '$projectId'
 group by organism, org_abbrev
 ";
