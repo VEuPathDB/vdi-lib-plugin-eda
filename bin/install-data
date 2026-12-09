@@ -49,11 +49,12 @@ my $type = $metadata->{type} && $metadata->{type}->{name};
 
 my $installer = ApiCommonData::Load::InstallEdaStudyFromArtifacts->new(\%requiredEnvVars);
 
+my $dbh = &getDbh();
+
 if ($type eq 'rnaseqrc') {
-  validateRnaseqrc($inputDir);
+  validateRnaseqrc($dbh, $inputDir);
   $installer->installData();
 } elsif ($type eq 'phenotype') {
-  my $dbh = &getDbh();
 
   my $inferredOrganisms = validatePhenotype($dbh, $inputDir, $requiredEnvVars{'PROJECT_ID'});
   $installer->installData();
